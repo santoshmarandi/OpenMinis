@@ -212,6 +212,8 @@ class NetworkCoverageTest {
             // routed through the chat proxy / Tailscale settings (only in builds
             // configured for statistics; a no-op otherwise).
             "stats/StatsClient.kt",
+            // Upstream CodexClientVersion direct GET to registry.npmjs.org/@openai/codex/latest.
+            "provider/openai/CodexClientVersion.kt",
         )
         val unknown = found - routed - directByDecision
         assertTrue("HTTP clients without a Settings > Network decision: $unknown", unknown.isEmpty())
