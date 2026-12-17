@@ -1,0 +1,353 @@
+package com.openminis.app.search
+
+import android.content.Context
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.FormBody
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+data class WebSearchItem(
+    val title: String,
+    val url: String,
+    val snippet: String,
+    val pageExcerpt: String = "",
+)
+
+data class WebSearchResult(
+    val query: String,
+    val providerUsed: WebSearchProvider,
+    val items: List<WebSearchItem>,
+    val error: String? = null,
+)
+
+/**
+ * Lightweight, zero-dependency HTTP web search + readable page snippet fetcher.
+ * Defaults to DuckDuckGo HTML (free, no API key required), with optional
+ * Tavily, Brave Search, or self-hosted SearXNG configured in Settings.
+ */
+object PreWebSearchService {
+
+    private const val USER_AGENT =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+
+    private val baseClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .writeTimeout(6, TimeUnit.SECONDS)
+            .callTimeout(10, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+    }
+
+    private val client: OkHttpClient
+        get() = com.openminis.app.network.NetworkHttp.client("pre_web_search", baseClient)
+
+    private val basePageClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(4500, TimeUnit.MILLISECONDS)
+            .followRedirects(true)
+            .build()
+    }
+
+    private val pageClient: OkHttpClient
+        get() = com.openminis.app.network.NetworkHttp.client("pre_web_search_page", basePageClient)
+
+    suspend fun search(
+        context: Context,
+        query: String,
+        maxResults: Int = 5,
+    ): WebSearchResult = withContext(Dispatchers.IO) {
+        val cleanQuery = query.trim()
+        if (cleanQuery.isEmpty()) {
+            return@withContext WebSearchResult(cleanQuery, WebSearchProvider.DUCKDUCKGO, emptyList(), "Empty query")
+        }
+
+        val preferred = WebSearchSettings.getProvider(context)
+        val apiKey = WebSearchSettings.getApiKey(context)
+        val searxUrl = WebSearchSettings.getSearxngUrl(context)
+        val fetchPages = WebSearchSettings.isFetchSnippetsEnabled(context)
+
+        var usedProvider = preferred
+        var items: List<WebSearchItem> = emptyList()
+        var lastError: String? = null
+
+        try {
+            items = when (preferred) {
+                WebSearchProvider.TAVILY -> {
+                    if (apiKey.isNotBlank()) searchTavily(cleanQuery, apiKey, maxResults)
+                    else {
+                        usedProvider = WebSearchProvider.DUCKDUCKGO
+                        searchDuckDuckGo(cleanQuery, maxResults)
+                    }
+                }
+                WebSearchProvider.BRAVE -> {
+                    if (apiKey.isNotBlank()) searchBrave(cleanQuery, apiKey, maxResults)
+                    else {
+                        usedProvider = WebSearchProvider.DUCKDUCKGO
+                        searchDuckDuckGo(cleanQuery, maxResults)
+                    }
+                }
+                WebSearchProvider.SEARXNG -> {
+                    if (searxUrl.isNotBlank()) searchSearxng(cleanQuery, searxUrl, maxResults)
+                    else {
+                        usedProvider = WebSearchProvider.DUCKDUCKGO
+                        searchDuckDuckGo(cleanQuery, maxResults)
+                    }
+                }
+                WebSearchProvider.DUCKDUCKGO -> searchDuckDuckGo(cleanQuery, maxResults)
+            }
+        } catch (e: Exception) {
+            lastError = e.message
+            // Graceful fallback to DuckDuckGo if a configured provider failed
+            if (usedProvider != WebSearchProvider.DUCKDUCKGO) {
+                try {
+                    usedProvider = WebSearchProvider.DUCKDUCKGO
+                    items = searchDuckDuckGo(cleanQuery, maxResults)
+                    lastError = null
+                } catch (fallbackErr: Exception) {
+                    lastError = fallbackErr.message ?: lastError
+                }
+            }
+        }
+
+        if (fetchPages && items.isNotEmpty() && usedProvider != WebSearchProvider.TAVILY) {
+            items = enrichWithPageExcerpts(items, maxPages = 2)
+        }
+
+        WebSearchResult(
+            query = cleanQuery,
+            providerUsed = usedProvider,
+            items = items,
+            error = if (items.isEmpty()) lastError else null,
+        )
+    }
+
+    private fun searchDuckDuckGo(query: String, maxResults: Int): List<WebSearchItem> {
+        val form = FormBody.Builder()
+            .add("q", query)
+            .add("kl", "wt-wt")
+            .build()
+        val request = Request.Builder()
+            .url("https://html.duckduckgo.com/html/")
+            .post(form)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "text/html,application/xhtml+xml")
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .build()
+
+        client.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("DuckDuckGo HTTP ${resp.code}")
+            val html = resp.body?.string().orEmpty()
+            return parseDuckDuckGoHtml(html, maxResults)
+        }
+    }
+
+    internal fun parseDuckDuckGoHtml(html: String, maxResults: Int): List<WebSearchItem> {
+        val results = mutableListOf<WebSearchItem>()
+        val titleLinkRegex = Regex(
+            """<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>""",
+            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
+        )
+        val snippetRegex = Regex(
+            """<a[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</a>|<div[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</div>""",
+            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
+        )
+
+        val linkMatches = titleLinkRegex.findAll(html).toList()
+        val snippetMatches = snippetRegex.findAll(html).toList()
+
+        for (i in linkMatches.indices) {
+            if (results.size >= maxResults) break
+            val m = linkMatches[i]
+            val rawHref = m.groupValues[1]
+            val resolvedUrl = unwrapDuckDuckGoUrl(rawHref)
+            if (resolvedUrl.isBlank() || resolvedUrl.contains("duckduckgo.com/y.js")) continue
+
+            val title = cleanHtmlText(m.groupValues[2])
+            if (title.isBlank()) continue
+
+            val snippetHtml = snippetMatches.getOrNull(i)?.let { sm ->
+                sm.groupValues[1].ifEmpty { sm.groupValues[2] }
+            }.orEmpty()
+            val snippet = cleanHtmlText(snippetHtml)
+
+            results.add(WebSearchItem(title = title, url = resolvedUrl, snippet = snippet))
+        }
+        return results
+    }
+
+    private fun unwrapDuckDuckGoUrl(href: String): String {
+        val unescaped = href.replace("&amp;", "&")
+        val uddgIndex = unescaped.indexOf("uddg=")
+        if (uddgIndex >= 0) {
+            val start = uddgIndex + 5
+            val end = unescaped.indexOf('&', start).let { if (it < 0) unescaped.length else it }
+            val encoded = unescaped.substring(start, end)
+            return runCatching { URLDecoder.decode(encoded, "UTF-8") }.getOrDefault(unescaped)
+        }
+        return if (unescaped.startsWith("//")) "https:$unescaped" else unescaped
+    }
+
+    private fun searchTavily(query: String, apiKey: String, maxResults: Int): List<WebSearchItem> {
+        val payload = JSONObject().apply {
+            put("api_key", apiKey)
+            put("query", query)
+            put("search_depth", "basic")
+            put("max_results", maxResults)
+            put("include_answer", false)
+            put("include_raw_content", false)
+        }
+        val body = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+        val req = Request.Builder()
+            .url("https://api.tavily.com/search")
+            .post(body)
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("Tavily HTTP ${resp.code}")
+            val json = JSONObject(resp.body?.string().orEmpty())
+            val arr = json.optJSONArray("results") ?: JSONArray()
+            return buildList {
+                for (i in 0 until minOf(arr.length(), maxResults)) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val title = o.optString("title", "").trim()
+                    val url = o.optString("url", "").trim()
+                    val content = o.optString("content", "").trim()
+                    if (title.isNotEmpty() && url.isNotEmpty()) {
+                        add(WebSearchItem(title = title, url = url, snippet = content))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun searchBrave(query: String, apiKey: String, maxResults: Int): List<WebSearchItem> {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val req = Request.Builder()
+            .url("https://api.search.brave.com/res/v1/web/search?q=$encoded&count=$maxResults")
+            .header("Accept", "application/json")
+            .header("X-Subscription-Token", apiKey)
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("Brave HTTP ${resp.code}")
+            val json = JSONObject(resp.body?.string().orEmpty())
+            val arr = json.optJSONObject("web")?.optJSONArray("results") ?: JSONArray()
+            return buildList {
+                for (i in 0 until minOf(arr.length(), maxResults)) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val title = o.optString("title", "").trim()
+                    val url = o.optString("url", "").trim()
+                    val desc = o.optString("description", "").trim()
+                    if (title.isNotEmpty() && url.isNotEmpty()) {
+                        add(WebSearchItem(title = title, url = url, snippet = desc))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun searchSearxng(query: String, baseUrl: String, maxResults: Int): List<WebSearchItem> {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val req = Request.Builder()
+            .url("$baseUrl/search?q=$encoded&format=json")
+            .header("User-Agent", USER_AGENT)
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("SearXNG HTTP ${resp.code}")
+            val json = JSONObject(resp.body?.string().orEmpty())
+            val arr = json.optJSONArray("results") ?: JSONArray()
+            return buildList {
+                for (i in 0 until minOf(arr.length(), maxResults)) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val title = o.optString("title", "").trim()
+                    val url = o.optString("url", "").trim()
+                    val content = o.optString("content", "").trim()
+                    if (title.isNotEmpty() && url.isNotEmpty()) {
+                        add(WebSearchItem(title = title, url = url, snippet = content))
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun enrichWithPageExcerpts(
+        items: List<WebSearchItem>,
+        maxPages: Int,
+    ): List<WebSearchItem> = coroutineScope {
+        val enriched = items.mapIndexed { idx, item ->
+            if (idx < maxPages && (item.url.startsWith("http://") || item.url.startsWith("https://"))) {
+                async(Dispatchers.IO) {
+                    val excerpt = withTimeoutOrNull(4000L) { fetchReadableExcerpt(item.url) }.orEmpty()
+                    item.copy(pageExcerpt = excerpt)
+                }
+            } else {
+                async { item }
+            }
+        }
+        enriched.awaitAll()
+    }
+
+    private fun fetchReadableExcerpt(url: String): String {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "text/html,application/xhtml+xml")
+            .build()
+        return runCatching {
+            pageClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use ""
+                val contentType = resp.header("Content-Type").orEmpty()
+                if (contentType.isNotEmpty() && !contentType.contains("html") && !contentType.contains("text")) {
+                    return@use ""
+                }
+                val raw = resp.body?.source()?.let { src ->
+                    src.request(128 * 1024L)
+                    src.buffer.clone().readUtf8()
+                }.orEmpty()
+                extractReadableText(raw, maxChars = 1100)
+            }
+        }.getOrDefault("")
+    }
+
+    private val stripNoiseRegex = Regex(
+        """<(script|style|noscript|svg|nav|header|footer)[^>]*>.*?</\1>""",
+        setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
+    )
+    private val tagRegex = Regex("""<[^>]+>""")
+    private val whitespaceRegex = Regex("""\s+""")
+
+    internal fun extractReadableText(html: String, maxChars: Int = 1100): String {
+        if (html.isBlank()) return ""
+        val noNoise = stripNoiseRegex.replace(html, " ")
+        val text = cleanHtmlText(noNoise)
+        return if (text.length <= maxChars) text else text.take(maxChars).trimEnd() + "..."
+    }
+
+    internal fun cleanHtmlText(raw: String): String {
+        if (raw.isBlank()) return ""
+        val noTags = tagRegex.replace(raw, " ")
+        val decoded = noTags
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&apos;", "'")
+            .replace("&nbsp;", " ")
+        return whitespaceRegex.replace(decoded, " ").trim()
+    }
+}

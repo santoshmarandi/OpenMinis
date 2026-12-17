@@ -3828,6 +3828,15 @@ class ChatViewModel(
     internal val _thinkingLevel = MutableStateFlow(ThinkingLevel.OFF)
     val thinkingLevel: StateFlow<ThinkingLevel> = _thinkingLevel.asStateFlow()
 
+    val preSearchEnabled: StateFlow<Boolean> = com.openminis.app.search.WebSearchSettings.enabledFlow
+
+    fun setPreSearchEnabled(enabled: Boolean) {
+        com.openminis.app.search.WebSearchSettings.setEnabled(context, enabled)
+    }
+
+    fun togglePreSearchEnabled(): Boolean =
+        com.openminis.app.search.WebSearchSettings.toggleEnabled(context)
+
     /**
      * [T-android-enhanced-cache] Enhanced Cache (1-hour Anthropic cache TTL)
      * toggle. Per-VM memory state, NOT persisted — mirrors iOS
@@ -10724,13 +10733,75 @@ class ChatViewModel(
                         // Build full fallback provider list upfront (mirrors iOS triedEntries approach)
                         val fallbackProviders = buildFallbackProviders(provider)
 
+                        var preSearchAssistantId: String? = null
+                        var preSearchBlocks: List<AssistantBlock> = emptyList()
+                        var effectiveSystemPrompt = systemPrompt
+
+                        if (helperConfig == null && !headless && modelBody.isNotBlank() &&
+                            com.openminis.app.search.WebSearchSettings.isEnabled(context)
+                        ) {
+                            val startedAt = System.currentTimeMillis()
+                            val msgId = "assistant_$startedAt"
+                            val blockId = "presearch_$startedAt"
+                            val runningBlock = AssistantBlock(
+                                id = blockId,
+                                kind = "tool_use",
+                                content = "",
+                                toolStatus = ToolBlockStatus.RUNNING,
+                                toolTitle = "Searching the web...",
+                                toolName = "web_search",
+                                toolArgs = """{"query":${escapeJson(modelBody.take(160))}}""",
+                                startTimeMs = startedAt,
+                            )
+                            preSearchAssistantId = msgId
+                            preSearchBlocks = listOf(runningBlock)
+                            val turnThinking = _thinkingLevel.value
+                            withContext(Dispatchers.Main) {
+                                _messages.value = _messages.value + ChatMessage(
+                                    id = msgId,
+                                    role = "assistant",
+                                    content = "",
+                                    isStreaming = true,
+                                    isAwaitingModelResponse = true,
+                                    toolBlocks = preSearchBlocks,
+                                    thinkingLevel = turnThinking,
+                                )
+                            }
+                            val outcome = runCatching {
+                                com.openminis.app.search.PreWebSearchRunner.run(
+                                    context = context,
+                                    userText = modelBody,
+                                    recentHistory = agentHistory.dropLast(1),
+                                    provider = provider,
+                                    blockId = blockId,
+                                    startedAtMs = startedAt,
+                                )
+                            }.onFailure { err ->
+                                AppLogger.warning(TAG_STREAM, "[PreWebSearch] failed: ${err.message}")
+                            }.getOrNull()
+
+                            if (outcome != null) {
+                                preSearchBlocks = listOf(outcome.uiBlock)
+                                effectiveSystemPrompt = buildString {
+                                    if (!systemPrompt.isNullOrBlank()) {
+                                        append(systemPrompt)
+                                    }
+                                    append(outcome.modelContextBlock)
+                                }
+                            } else {
+                                preSearchBlocks = emptyList()
+                            }
+                        }
+
                         AppLogger.info(TAG_STREAM, "send runAgentLoop CALL")
                         runAgentLoop(
                             provider = provider,
-                            systemPrompt = systemPrompt,
+                            systemPrompt = effectiveSystemPrompt,
                             fallbackProviders = fallbackProviders,
                             fallbackStrategy = activeFallbackStrategy,
                             prefill = prefill,
+                            initialAssistantId = preSearchAssistantId,
+                            initialToolBlocks = preSearchBlocks,
                         )
                         AppLogger.info(TAG_STREAM, "send runAgentLoop RETURN normal")
                         // Drain any prompts the user queued while this loop was running.
@@ -11869,6 +11940,8 @@ class ChatViewModel(
         // [T-scheduled-tool-prefill] Tool calls already decided for this
         // loop's first turn. See [pendingScriptedTurn] below.
         prefill: List<com.openminis.app.scheduled.PrefilledToolCall> = emptyList(),
+        initialAssistantId: String? = null,
+        initialToolBlocks: List<AssistantBlock> = emptyList(),
     ) {
         // [T-android-stop-late-write] Bracket the loop with its turn token.
         // Stop bumps the token (cancelStream -> liveTurn.cancel), and the end
@@ -11876,7 +11949,10 @@ class ChatViewModel(
         // that already started the next turn keeps its token.
         val turnGen = liveTurn.begin()
         try {
-            runAgentLoopBody(provider, systemPrompt, fallbackProviders, fallbackStrategy, prefill, turnGen)
+            runAgentLoopBody(
+                provider, systemPrompt, fallbackProviders, fallbackStrategy,
+                prefill, turnGen, initialAssistantId, initialToolBlocks,
+            )
         } catch (ce: kotlinx.coroutines.CancellationException) {
             // [stop-diag] Logged and rethrown; behaviour unchanged.
             AppLogger.info(TAG_STREAM, "[stop-diag] runAgentLoop EXIT reason=cancelled sid=$activeSessionId cause=${ce.message}")
@@ -11899,6 +11975,8 @@ class ChatViewModel(
         fallbackStrategy: com.openminis.app.data.model.FallbackStrategy,
         prefill: List<com.openminis.app.scheduled.PrefilledToolCall>,
         turnGen: Long,
+        initialAssistantId: String? = null,
+        initialToolBlocks: List<AssistantBlock> = emptyList(),
     ) {
         AppLogger.info(TAG_STREAM, "runAgentLoop ENTER provider=${provider.javaClass.simpleName} historySize=${agentHistory.size}")
         // [T-android-mem-probe-trust] Send-path context shape. The existing
@@ -11958,7 +12036,7 @@ class ChatViewModel(
         // starts empty and `buildTurnParts(allToolBlocks, turnStartBlockIndex,
         // toolInputMap)` continues to slice only the current turn's blocks
         // (turnStartBlockIndex is captured at iteration start to 0 after reset).
-        var assistantId = "assistant_${System.currentTimeMillis()}"
+        var assistantId = initialAssistantId ?: "assistant_${System.currentTimeMillis()}"
         liveTurn.markAssistant(turnGen, assistantId)
         // [T-android-concurrent-tools] Synchronized because the tool-dispatch
         // loop now runs its calls concurrently on Dispatchers.IO, and each of
@@ -11971,7 +12049,9 @@ class ChatViewModel(
         // the cheap, obviously-correct fix at this list's write rate; the
         // alternative (hand-rolled barriers around every mutation site) would
         // be easy to get subtly wrong for no measurable gain.
-        val allToolBlocks = java.util.Collections.synchronizedList(mutableListOf<AssistantBlock>())
+        val allToolBlocks = java.util.Collections.synchronizedList(mutableListOf<AssistantBlock>()).apply {
+            if (initialToolBlocks.isNotEmpty()) addAll(initialToolBlocks)
+        }
         // Per-tool ring of the most recent `accumulated` JSON snapshots emitted
         // by `LLMStreamChunk.ToolInputDelta`. Capped at TOOL_INPUT_CHUNK_RING_MAX
         // entries per tool id so memory stays bounded even on long streams.
@@ -12114,11 +12194,25 @@ class ChatViewModel(
         // forced-reasoning model still streams reasoning_content.
         val turnThinkingLevel = _thinkingLevel.value
         withContext(Dispatchers.Main) {
-            _messages.value = _messages.value + ChatMessage(
-                id = assistantId, role = "assistant", content = "", isStreaming = true,
-                isAwaitingModelResponse = true,
-                thinkingLevel = turnThinkingLevel,
-            )
+            val cur = _messages.value
+            val existingIdx = cur.indexOfFirst { it.id == assistantId }
+            if (existingIdx >= 0) {
+                val updated = cur.toMutableList()
+                updated[existingIdx] = updated[existingIdx].copy(
+                    isStreaming = true,
+                    isAwaitingModelResponse = true,
+                    toolBlocks = allToolBlocks.toList(),
+                    thinkingLevel = turnThinkingLevel,
+                )
+                _messages.value = updated
+            } else {
+                _messages.value = cur + ChatMessage(
+                    id = assistantId, role = "assistant", content = "", isStreaming = true,
+                    isAwaitingModelResponse = true,
+                    toolBlocks = allToolBlocks.toList(),
+                    thinkingLevel = turnThinkingLevel,
+                )
+            }
         }
 
         // Tracks whether the loop was exited via a `break` (any reason — no

@@ -42,6 +42,23 @@ fun AgentToolsSettingsScreen(onBack: () -> Unit) {
         mutableStateOf(com.openminis.app.agent.userask.UserAskSettings.notifyInBackground(context))
     }
     var showWaitPicker by remember { mutableStateOf(false) }
+    var preSearchEnabled by remember {
+        mutableStateOf(com.openminis.app.search.WebSearchSettings.isEnabled(context))
+    }
+    var preSearchProvider by remember {
+        mutableStateOf(com.openminis.app.search.WebSearchSettings.getProvider(context))
+    }
+    var preSearchFetchSnippets by remember {
+        mutableStateOf(com.openminis.app.search.WebSearchSettings.isFetchSnippetsEnabled(context))
+    }
+    var preSearchApiKey by remember {
+        mutableStateOf(com.openminis.app.search.WebSearchSettings.getApiKey(context))
+    }
+    var preSearchSearxngUrl by remember {
+        mutableStateOf(com.openminis.app.search.WebSearchSettings.getSearxngUrl(context))
+    }
+    var showSearchProviderPicker by remember { mutableStateOf(false) }
+    var showSearchConfigDialog by remember { mutableStateOf(false) }
     // [PAR-261102-03] Whether the notify switch can do what it says. Looked at
     // again on every return, since system settings reports nothing back.
     val notifyScope = androidx.compose.runtime.rememberCoroutineScope()
@@ -71,6 +88,53 @@ fun AgentToolsSettingsScreen(onBack: () -> Unit) {
     }
 
     SettingsScaffold(title = stringResource(R.string.settings_agent_tools), onBack = onBack) {
+        SettingsSection(
+            footer = "Automatically searches the web before your model thinks and answers, improving accuracy on smaller or local models.",
+        ) {
+            SettingsSwitchRow(
+                title = "Web Search Before Thinking",
+                checked = preSearchEnabled,
+                onCheckedChange = {
+                    preSearchEnabled = it
+                    com.openminis.app.search.WebSearchSettings.setEnabled(context, it)
+                },
+                showDivider = preSearchEnabled,
+            )
+            if (preSearchEnabled) {
+                SettingsValueRow(
+                    title = "Search Provider",
+                    value = preSearchProvider.displayName,
+                    onClick = { showSearchProviderPicker = true },
+                    showDivider = true,
+                )
+                if (preSearchProvider == com.openminis.app.search.WebSearchProvider.TAVILY ||
+                    preSearchProvider == com.openminis.app.search.WebSearchProvider.BRAVE
+                ) {
+                    SettingsValueRow(
+                        title = "${preSearchProvider.displayName} Key",
+                        value = if (preSearchApiKey.isBlank()) "Not set" else "••••" + preSearchApiKey.takeLast(4),
+                        onClick = { showSearchConfigDialog = true },
+                        showDivider = true,
+                    )
+                } else if (preSearchProvider == com.openminis.app.search.WebSearchProvider.SEARXNG) {
+                    SettingsValueRow(
+                        title = "SearXNG Base URL",
+                        value = preSearchSearxngUrl.ifBlank { "Not set" },
+                        onClick = { showSearchConfigDialog = true },
+                        showDivider = true,
+                    )
+                }
+                SettingsSwitchRow(
+                    title = "Fetch Top Page Excerpts",
+                    checked = preSearchFetchSnippets,
+                    onCheckedChange = {
+                        preSearchFetchSnippets = it
+                        com.openminis.app.search.WebSearchSettings.setFetchSnippetsEnabled(context, it)
+                    },
+                    showDivider = false,
+                )
+            }
+        }
         SettingsSection(footer = stringResource(R.string.agent_tools_browser_footer)) {
             SettingsSwitchRow(
                 title = stringResource(R.string.agent_tools_browser),
@@ -129,6 +193,79 @@ fun AgentToolsSettingsScreen(onBack: () -> Unit) {
                     )
                 }
             }
+        }
+        if (showSearchProviderPicker) {
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { showSearchProviderPicker = false },
+                title = { androidx.compose.material3.Text("Search Provider") },
+                text = {
+                    androidx.compose.foundation.layout.Column {
+                        for (p in com.openminis.app.search.WebSearchProvider.entries) {
+                            SettingsChoiceRow(
+                                title = p.displayName,
+                                selected = p == preSearchProvider,
+                                onSelect = {
+                                    preSearchProvider = p
+                                    com.openminis.app.search.WebSearchSettings.setProvider(context, p)
+                                    showSearchProviderPicker = false
+                                },
+                                showDivider = false,
+                            )
+                        }
+                    }
+                },
+                confirmButton = {},
+                dismissButton = {
+                    androidx.compose.material3.TextButton(onClick = { showSearchProviderPicker = false }) {
+                        androidx.compose.material3.Text(stringResource(R.string.user_ask_cancel))
+                    }
+                },
+            )
+        }
+        if (showSearchConfigDialog) {
+            val isSearx = preSearchProvider == com.openminis.app.search.WebSearchProvider.SEARXNG
+            var draft by remember(showSearchConfigDialog) {
+                mutableStateOf(if (isSearx) preSearchSearxngUrl else preSearchApiKey)
+            }
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { showSearchConfigDialog = false },
+                title = {
+                    androidx.compose.material3.Text(
+                        if (isSearx) "SearXNG Base URL" else "${preSearchProvider.displayName} Key",
+                    )
+                },
+                text = {
+                    androidx.compose.material3.OutlinedTextField(
+                        value = draft,
+                        onValueChange = { draft = it },
+                        singleLine = true,
+                        placeholder = {
+                            androidx.compose.material3.Text(
+                                if (isSearx) "https://searx.example.com" else "Enter API key",
+                            )
+                        },
+                    )
+                },
+                confirmButton = {
+                    androidx.compose.material3.TextButton(onClick = {
+                        if (isSearx) {
+                            preSearchSearxngUrl = draft.trim().trimEnd('/')
+                            com.openminis.app.search.WebSearchSettings.setSearxngUrl(context, preSearchSearxngUrl)
+                        } else {
+                            preSearchApiKey = draft.trim()
+                            com.openminis.app.search.WebSearchSettings.setApiKey(context, preSearchApiKey)
+                        }
+                        showSearchConfigDialog = false
+                    }) {
+                        androidx.compose.material3.Text("Save")
+                    }
+                },
+                dismissButton = {
+                    androidx.compose.material3.TextButton(onClick = { showSearchConfigDialog = false }) {
+                        androidx.compose.material3.Text(stringResource(R.string.user_ask_cancel))
+                    }
+                },
+            )
         }
         if (showWaitPicker) {
             androidx.compose.material3.AlertDialog(

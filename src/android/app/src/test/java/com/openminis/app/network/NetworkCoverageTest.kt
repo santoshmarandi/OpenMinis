@@ -201,6 +201,7 @@ class NetworkCoverageTest {
             "mcp/oauth/MCPOAuthController.kt", "ui/settings/MCPIntegrationsScreen.kt",
             // The module itself.
             "network/NetworkHttp.kt", "network/NetworkUrlRequest.kt",
+            "search/PreWebSearchService.kt",
         )
         val directByDecision = setOf(
             "ui/sandbox/MirrorSettingsScreen.kt", // mirror speed test measures this network itself

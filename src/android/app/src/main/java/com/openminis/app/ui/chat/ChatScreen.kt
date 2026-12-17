@@ -7861,6 +7861,25 @@ fun ChatScreen(
                             )
                         }
 
+                        Spacer(modifier = Modifier.width(8.dp))
+
+                        // Pre-Search toggle: automatically searches the web before model thinking
+                        val preSearchEnabled by viewModel.preSearchEnabled.collectAsState()
+                        InputCircleButton(
+                            onClick = { viewModel.togglePreSearchEnabled() },
+                        ) {
+                            Icon(
+                                Icons.Default.Language,
+                                contentDescription = if (preSearchEnabled) "Web Search First: On" else "Web Search First: Off",
+                                tint = if (preSearchEnabled) {
+                                    ChatColors.sendButton
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                },
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+
                         // T187: Exit Edit Mode pill, only while editingMessageId
                         // is non-null. Tap clears the edit flag + composer text
                         // without truncating history. iOS parity:

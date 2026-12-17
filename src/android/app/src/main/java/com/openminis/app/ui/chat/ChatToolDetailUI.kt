@@ -536,6 +536,9 @@ internal fun ToolDetailSheet(
                     // ── Agent: stacked cards (header · current tool · screenshot · result) ──
                     com.openminis.app.agent.jobs.HelperRunner.TOOL_NAME -> HelperDetailContent(block)
 
+                    // ── Pre-Search: query + clickable source cards ──
+                    "web_search" -> WebSearchDetailContent(block, toolArgsObj)
+
                     // ── Shell: black rounded terminal card (mirrors iOS ToolLiveSheet) ──
                     "shell_execute" -> {
                         val command = extractShellCommand(toolArgsObj, block)
@@ -1540,6 +1543,106 @@ private fun initialRevealChunks(chunks: List<String>): Int {
  * `scrollState.value` vs `maxValue` instead only grows the window once the user
  * has actually scrolled near the end of what's currently revealed.
  */
+@Composable
+private fun WebSearchDetailContent(
+    block: AssistantBlock,
+    toolArgsObj: org.json.JSONObject,
+) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val query = toolArgsObj.optString("query", "")
+    val providerId = toolArgsObj.optString("provider", "")
+    val resultsArr = toolArgsObj.optJSONArray("results")
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        if (query.isNotBlank()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(ChatColors.toolBg, RoundedCornerShape(10.dp))
+                    .border(0.5.dp, ChatColors.toolBorder, RoundedCornerShape(10.dp))
+                    .padding(12.dp),
+            ) {
+                Text(
+                    text = if (providerId.isNotBlank()) "Query ($providerId)" else "Query",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = ChatColors.tertiaryText,
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = query,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = ChatColors.primaryText,
+                )
+            }
+        }
+        if (resultsArr != null && resultsArr.length() > 0) {
+            for (i in 0 until resultsArr.length()) {
+                val obj = resultsArr.optJSONObject(i) ?: continue
+                val title = obj.optString("title", "")
+                val url = obj.optString("url", "")
+                val snippet = obj.optString("snippet", "")
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(ChatColors.toolBg)
+                        .border(0.5.dp, ChatColors.toolBorder, RoundedCornerShape(10.dp))
+                        .clickable(enabled = url.startsWith("http")) {
+                            runCatching {
+                                val intent = android.content.Intent(
+                                    android.content.Intent.ACTION_VIEW,
+                                    android.net.Uri.parse(url),
+                                ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                context.startActivity(intent)
+                            }
+                        }
+                        .padding(12.dp),
+                ) {
+                    Text(
+                        text = "${i + 1}. $title",
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = ChatColors.link,
+                    )
+                    if (url.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = url,
+                            fontSize = 11.sp,
+                            color = ChatColors.tertiaryText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (snippet.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = snippet,
+                            fontSize = 12.5.sp,
+                            color = ChatColors.secondaryText,
+                            lineHeight = 17.sp,
+                        )
+                    }
+                }
+            }
+        } else if (block.content.isNotBlank()) {
+            Text(
+                text = block.content,
+                fontSize = 13.sp,
+                color = ChatColors.secondaryText,
+                modifier = Modifier.padding(4.dp),
+            )
+        }
+    }
+}
+
 @Composable
 private fun LazyRevealToolText(
     bodyText: String,
