@@ -79,9 +79,9 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew :app:assembleGithubDebug \
-            -Dorg.gradle.jvmargs="-Xmx2g -XX:MaxMetaspaceSize=512m" \
-            -Dkotlin.daemon.jvmargs="-Xmx3g" \
-            --max-workers=2
+            -Dorg.gradle.jvmargs="-Xmx3g" \
+            -Dkotlin.daemon.jvmargs="-Xmx7g" \
+            --max-workers=1
 
       - name: Run unit tests
         timeout-minutes: 10
@@ -90,9 +90,9 @@ jobs:
           ./gradlew :app:testGithubDebugUnitTest \
             --tests "com.openminis.app.network.NetworkCoverageTest" \
             --tests "com.openminis.app.search.*" \
-            -Dorg.gradle.jvmargs="-Xmx2g -XX:MaxMetaspaceSize=512m" \
-            -Dkotlin.daemon.jvmargs="-Xmx3g" \
-            --max-workers=2
+            -Dorg.gradle.jvmargs="-Xmx3g" \
+            -Dkotlin.daemon.jvmargs="-Xmx7g" \
+            --max-workers=1
 
       - name: Upload APK
         uses: actions/upload-artifact@v7
