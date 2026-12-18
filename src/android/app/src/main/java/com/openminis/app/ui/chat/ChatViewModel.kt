@@ -10745,6 +10745,7 @@ class ChatViewModel(
                             val preThinkId = "prethink_$startedAt"
                             val searchBlockId = "presearch_$startedAt"
                             val turnThinking = _thinkingLevel.value
+                            val uiThinking = if (turnThinking.isEnabled) turnThinking else com.openminis.app.data.model.ThinkingLevel.MEDIUM
                             preSearchAssistantId = msgId
                             val livePreThinkBlock = AssistantBlock(
                                 id = preThinkId,
@@ -10761,7 +10762,7 @@ class ChatViewModel(
                                     isStreaming = true,
                                     isAwaitingModelResponse = true,
                                     toolBlocks = preSearchBlocks,
-                                    thinkingLevel = turnThinking,
+                                    thinkingLevel = uiThinking,
                                 )
                             }
                             fun updatePreSearchBubble(blocks: List<AssistantBlock>) {
@@ -12247,6 +12248,9 @@ class ChatViewModel(
         // turns the user explicitly asked not to surface, even when a
         // forced-reasoning model still streams reasoning_content.
         val turnThinkingLevel = _thinkingLevel.value
+        val uiThinkingLevel = if (turnThinkingLevel.isEnabled || allToolBlocks.any { it.kind == "thinking" }) {
+            if (turnThinkingLevel.isEnabled) turnThinkingLevel else ThinkingLevel.MEDIUM
+        } else turnThinkingLevel
         withContext(Dispatchers.Main) {
             val cur = _messages.value
             val existingIdx = cur.indexOfFirst { it.id == assistantId }
@@ -12256,7 +12260,7 @@ class ChatViewModel(
                     isStreaming = true,
                     isAwaitingModelResponse = true,
                     toolBlocks = allToolBlocks.toList(),
-                    thinkingLevel = turnThinkingLevel,
+                    thinkingLevel = uiThinkingLevel,
                 )
                 _messages.value = updated
             } else {
@@ -12264,7 +12268,7 @@ class ChatViewModel(
                     id = assistantId, role = "assistant", content = "", isStreaming = true,
                     isAwaitingModelResponse = true,
                     toolBlocks = allToolBlocks.toList(),
-                    thinkingLevel = turnThinkingLevel,
+                    thinkingLevel = uiThinkingLevel,
                 )
             }
         }

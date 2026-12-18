@@ -138,6 +138,16 @@ object PreWebSearchService {
             }
         }
 
+        if (items.isEmpty() && usedProvider != WebSearchProvider.DUCKDUCKGO) {
+            try {
+                usedProvider = WebSearchProvider.DUCKDUCKGO
+                items = searchDuckDuckGo(cleanQuery, maxResults)
+                if (items.isNotEmpty()) lastError = null
+            } catch (fallbackErr: Exception) {
+                lastError = fallbackErr.message ?: lastError
+            }
+        }
+
         if (fetchPages && items.isNotEmpty() &&
             usedProvider != WebSearchProvider.TAVILY &&
             usedProvider != WebSearchProvider.INBUILT_BROWSER
@@ -161,62 +171,96 @@ object PreWebSearchService {
         browserOwnerId: String,
     ): List<WebSearchItem> {
         val encoded = URLEncoder.encode(query, "UTF-8")
-        val searchUrl = "https://html.duckduckgo.com/html/?q=$encoded"
-        val nav = browserTabPool.execute(
-            BrowserActionInput(action = BrowserAction.NAVIGATE, url = searchUrl),
-            owner = browserOwnerId,
+        val candidates = listOf(
+            "https://html.duckduckgo.com/html/?q=$encoded",
+            "https://lite.duckduckgo.com/lite/?q=$encoded",
+            "https://www.bing.com/search?q=$encoded",
         )
-        if (!nav.success) {
-            throw IllegalStateException("Inbuilt browser navigate failed: ${nav.text}")
-        }
 
         val extractJs = """
-            (function() {
+            return (function() {
               const out = [];
-              const links = document.querySelectorAll('a.result__a');
-              const snippets = document.querySelectorAll('.result__snippet');
-              for (let i = 0; i < links.length && out.length < $maxResults; i++) {
-                let href = links[i].getAttribute('href') || '';
+              const seen = new Set();
+              function pushItem(title, href, snippet) {
+                if (!title || !href) return;
                 const m = href.match(/[?&]uddg=([^&]+)/);
                 if (m) {
                   try { href = decodeURIComponent(m[1]); } catch (_) {}
                 }
-                if (!href || href.includes('duckduckgo.com/y.js')) continue;
                 if (href.startsWith('//')) href = 'https:' + href;
-                const title = (links[i].innerText || '').trim();
-                const snippet = snippets[i] ? (snippets[i].innerText || '').trim() : '';
-                if (title && href.startsWith('http')) {
-                  out.push({ title, url: href, snippet });
+                if (!href.startsWith('http') || href.includes('duckduckgo.com/y.js')) return;
+                if (seen.has(href)) return;
+                seen.add(href);
+                out.push({ title: title.trim(), url: href, snippet: (snippet || '').trim() });
+              }
+
+              // DuckDuckGo HTML
+              const ddgLinks = document.querySelectorAll('a.result__a');
+              const ddgSnippets = document.querySelectorAll('.result__snippet');
+              for (let i = 0; i < ddgLinks.length && out.length < $maxResults; i++) {
+                pushItem(ddgLinks[i].innerText, ddgLinks[i].getAttribute('href') || '', ddgSnippets[i] ? ddgSnippets[i].innerText : '');
+              }
+
+              // DuckDuckGo Lite
+              if (out.length === 0) {
+                const liteLinks = document.querySelectorAll('a.result-link');
+                const liteSnippets = document.querySelectorAll('td.result-snippet');
+                for (let i = 0; i < liteLinks.length && out.length < $maxResults; i++) {
+                  pushItem(liteLinks[i].innerText, liteLinks[i].getAttribute('href') || '', liteSnippets[i] ? liteSnippets[i].innerText : '');
                 }
               }
+
+              // Bing
+              if (out.length === 0) {
+                const bingItems = document.querySelectorAll('li.b_algo');
+                for (let i = 0; i < bingItems.length && out.length < $maxResults; i++) {
+                  const a = bingItems[i].querySelector('h2 a');
+                  const p = bingItems[i].querySelector('.b_caption p, p');
+                  if (a) pushItem(a.innerText, a.getAttribute('href') || '', p ? p.innerText : '');
+                }
+              }
+
               return JSON.stringify(out);
             })();
         """.trimIndent()
 
-        val jsRes = browserTabPool.execute(
-            BrowserActionInput(action = BrowserAction.EXECUTE_JS, script = extractJs),
-            owner = browserOwnerId,
-        )
-        if (!jsRes.success || jsRes.text.isBlank()) {
-            return emptyList()
-        }
+        var parsed: List<WebSearchItem> = emptyList()
+        for (searchUrl in candidates) {
+            val nav = runCatching {
+                browserTabPool.execute(
+                    BrowserActionInput(action = BrowserAction.NAVIGATE, url = searchUrl),
+                    owner = browserOwnerId,
+                )
+            }.getOrNull()
+            if (nav == null || !nav.success) continue
 
-        val parsed = runCatching {
-            val raw = jsRes.text.trim()
-            val arrJson = if (raw.startsWith("[")) raw else raw.substringAfter("[").let { "[$it" }
-            val arr = JSONArray(arrJson)
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    val title = o.optString("title", "").trim()
-                    val url = o.optString("url", "").trim()
-                    val snippet = o.optString("snippet", "").trim()
-                    if (title.isNotEmpty() && url.isNotEmpty()) {
-                        add(WebSearchItem(title = title, url = url, snippet = snippet))
+            val jsRes = runCatching {
+                browserTabPool.execute(
+                    BrowserActionInput(action = BrowserAction.EXECUTE_JS, script = extractJs),
+                    owner = browserOwnerId,
+                )
+            }.getOrNull()
+            if (jsRes == null || !jsRes.success || jsRes.text.isBlank()) continue
+
+            parsed = runCatching {
+                val raw = jsRes.text.trim()
+                val arrJson = if (raw.startsWith("[")) raw else raw.substringAfter("[").let { "[$it" }
+                val arr = JSONArray(arrJson)
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val title = o.optString("title", "").trim()
+                        val url = o.optString("url", "").trim()
+                        val snippet = o.optString("snippet", "").trim()
+                        if (title.isNotEmpty() && url.isNotEmpty()) {
+                            add(WebSearchItem(title = title, url = url, snippet = snippet))
+                        }
                     }
                 }
-            }
-        }.getOrDefault(emptyList())
+            }.getOrDefault(emptyList())
+
+            if (parsed.isNotEmpty()) break
+        }
 
         if (!fetchPages || parsed.isEmpty()) return parsed
 
