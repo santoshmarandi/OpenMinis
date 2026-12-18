@@ -119,14 +119,14 @@ object PreWebSearchRunner {
                 val res = PreWebSearchService.search(
                     context = context,
                     query = q,
-                    maxResults = 4,
+                    maxResults = 8,
                     browserTabPool = browserTabPool,
                     browserOwnerId = browserOwnerId,
                 )
                 usedProvider = res.providerUsed
                 if (res.error != null) lastError = res.error
                 for (item in res.items) {
-                    if (seenUrls.add(item.url) && combinedItems.size < 8) {
+                    if (seenUrls.add(item.url) && combinedItems.size < 12) {
                         combinedItems.add(item)
                     }
                 }
@@ -270,11 +270,11 @@ object PreWebSearchRunner {
         val systemPrompt =
             "You are in Stage 1 (Initial Thinking & Search Decision). " +
                 "Think step-by-step about the user's message and decide whether you need web search:\n" +
-                "- If you already have a complete, accurate, satisfied answer from your own knowledge (e.g. casual greetings, simple conversation, timeless concepts, or facts you are 100% certain about), end with:\n" +
-                "NEED_SEARCH: NO\n" +
-                "- If you need up-to-date facts, local/real-time info, docs, or are even slightly uncertain, end with:\n" +
+                "- Output `NEED_SEARCH: NO` ONLY for pure casual greetings (e.g. 'hi', 'hello'), thanks, or simple chit-chat.\n" +
+                "- For ANY factual, technical, coding, product, pricing, news, local, or how-to question—or if any detail could be incomplete or outdated—you MUST output:\n" +
                 "NEED_SEARCH: YES\n" +
-                "SEARCH_QUERY: <1-2 concise web search queries, each on its own line>\n" +
+                "SEARCH_QUERY: <1-2 focused web search queries>\n" +
+                "QUERY RULES: Every SEARCH_QUERY MUST directly use the exact topic, names, and keywords from the user's message (plus context from recent conversation if it is a follow-up). NEVER invent unrelated topics (like random news) and NEVER add meta-words like 'reliable sources'.\n" +
                 "Do NOT write the final user answer yet."
 
         val (thinkText, rawText) = streamThinkingCall(
@@ -349,7 +349,7 @@ object PreWebSearchRunner {
                 "At the end of your output, include these exact lines:\n" +
                 "VERIFIED: YES or NO\n" +
                 "REASON: <1 concise sentence>\n" +
-                "If VERIFIED is NO, also include 1 improved query:\n" +
+                "If VERIFIED is NO, also include 1 improved query that stays strictly on the user's exact topic and keywords (never add meta-words like 'reliable sources'):\n" +
                 "NEXT_QUERY: <refined search query>\n" +
                 "Do NOT write the final user answer yet."
 

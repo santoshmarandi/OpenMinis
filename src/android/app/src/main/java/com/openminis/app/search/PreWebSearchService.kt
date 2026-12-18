@@ -152,7 +152,7 @@ object PreWebSearchService {
             usedProvider != WebSearchProvider.TAVILY &&
             usedProvider != WebSearchProvider.INBUILT_BROWSER
         ) {
-            items = enrichWithPageExcerpts(items, maxPages = 2)
+            items = enrichWithPageExcerpts(items, maxPages = 4)
         }
 
         WebSearchResult(
@@ -269,7 +269,7 @@ object PreWebSearchService {
         if (!fetchPages || parsed.isEmpty()) return parsed
 
         return parsed.mapIndexed { idx, item ->
-            if (idx < 2 && item.url.startsWith("http")) {
+            if (idx < 4 && item.url.startsWith("http")) {
                 val excerpt = withTimeoutOrNull(7000L) {
                     runCatching {
                         val open = browserTabPool.execute(
@@ -281,7 +281,7 @@ object PreWebSearchService {
                             BrowserActionInput(action = BrowserAction.GET_READABLE),
                             owner = browserOwnerId,
                         )
-                        if (readable.success) readable.text.trim().take(1200) else ""
+                        if (readable.success) readable.text.trim().take(1600) else ""
                     }.getOrDefault("")
                 }.orEmpty()
                 item.copy(pageExcerpt = excerpt)
