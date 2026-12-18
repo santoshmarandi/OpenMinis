@@ -241,8 +241,8 @@ object PreWebSearchRunner {
 
         val systemPrompt =
             "You are in Stage 1 (Initial Thinking & Web Search Planning). " +
-                "First, think step-by-step about what the user is asking, what facts or recent details could be missing or uncertain in your own weights, and what needs to be verified on the web. " +
-                "Then, at the end of your output, write 1 or 2 concise web search queries, each on its own line starting strictly with `SEARCH_QUERY: `. " +
+                "Think step-by-step about what the user wrote and what information, best practices, or facts from the web will help craft the best, most thoughtful response (even for greetings, plan a query about how to respond best or relevant context). " +
+                "Then, at the end of your output, write 1 or 2 concise web search queries directly relevant to answering the user's message, each on its own line starting strictly with `SEARCH_QUERY: `. " +
                 "Do NOT write the final answer yet."
 
         val (thinkText, rawText) = streamThinkingCall(
@@ -488,10 +488,10 @@ object PreWebSearchRunner {
                 append("</web_search_results>\n")
                 append("<grounded_thinking_instructions>\n")
                 append("Final Stage (Grounded Thinking & Answer): Live web search HAS ALREADY BEEN EXECUTED for this user message and the verified results are in <web_search_results> above. Review <pre_search_and_verification_thinking> and <web_search_results>, then think step-by-step:\n")
-                append("1. You MUST read and base your answer directly on the retrieved <web_search_results> above—never ignore them or claim you did not search.\n")
-                append("2. Verify key facts, dates, APIs, or numbers directly against the retrieved sources.\n")
+                append("1. CRITICAL: You MUST read and actively use the retrieved <web_search_results> above to shape your answer—even for greetings or simple prompts. NEVER dismiss the search as unnecessary or ignore the retrieved sources.\n")
+                append("2. Verify key facts, best practices, dates, APIs, or numbers directly against the retrieved sources.\n")
                 append("3. Fix any gaps or assumptions identified during verification.\n")
-                append("4. Synthesize an intelligent, accurate, high-quality answer tailored to the user's request. Cite relevant sources inline (e.g. [1], [2]) or with links.\n")
+                append("4. Synthesize an intelligent, accurate, high-quality answer grounded in the sources and cite relevant sources inline (e.g. [1], [2]).\n")
                 append("5. If anything remains uncertain even after retries, state it clearly—never fabricate details.\n")
                 append("</grounded_thinking_instructions>")
             }
