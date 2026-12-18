@@ -487,11 +487,12 @@ object PreWebSearchRunner {
                 }
                 append("</web_search_results>\n")
                 append("<grounded_thinking_instructions>\n")
-                append("Final Stage (Grounded Thinking & Answer): Review <pre_search_and_verification_thinking> and the verified <web_search_results> above. Think step-by-step:\n")
-                append("1. Verify key facts, dates, APIs, or numbers directly against the retrieved sources.\n")
-                append("2. Fix any gaps or assumptions identified during verification.\n")
-                append("3. Synthesize an intelligent, accurate, high-quality answer tailored to the user's request. Cite relevant sources inline (e.g. [1], [2]) or with links.\n")
-                append("4. If anything remains uncertain even after retries, state it clearly—never fabricate details.\n")
+                append("Final Stage (Grounded Thinking & Answer): Live web search HAS ALREADY BEEN EXECUTED for this user message and the verified results are in <web_search_results> above. Review <pre_search_and_verification_thinking> and <web_search_results>, then think step-by-step:\n")
+                append("1. You MUST read and base your answer directly on the retrieved <web_search_results> above—never ignore them or claim you did not search.\n")
+                append("2. Verify key facts, dates, APIs, or numbers directly against the retrieved sources.\n")
+                append("3. Fix any gaps or assumptions identified during verification.\n")
+                append("4. Synthesize an intelligent, accurate, high-quality answer tailored to the user's request. Cite relevant sources inline (e.g. [1], [2]) or with links.\n")
+                append("5. If anything remains uncertain even after retries, state it clearly—never fabricate details.\n")
                 append("</grounded_thinking_instructions>")
             }
         }

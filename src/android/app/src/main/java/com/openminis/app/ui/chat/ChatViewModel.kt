@@ -10837,11 +10837,25 @@ class ChatViewModel(
 
                             if (outcome != null) {
                                 preSearchBlocks = outcome.uiBlocks
-                                effectiveSystemPrompt = buildString {
-                                    if (!systemPrompt.isNullOrBlank()) {
-                                        append(systemPrompt)
+                                val lastIdx = agentHistory.lastIndex
+                                if (lastIdx >= 0 && agentHistory[lastIdx].role == LLMMessage.Role.USER) {
+                                    val lastMsg = agentHistory[lastIdx]
+                                    val updatedParts = if (lastMsg.contentParts.isNotEmpty()) {
+                                        lastMsg.contentParts + com.openminis.app.data.model.AgentContentPart.Text(outcome.modelContextBlock)
+                                    } else {
+                                        emptyList()
                                     }
-                                    append(outcome.modelContextBlock)
+                                    agentHistory[lastIdx] = lastMsg.copy(
+                                        content = lastMsg.content + outcome.modelContextBlock,
+                                        contentParts = updatedParts,
+                                    )
+                                } else {
+                                    effectiveSystemPrompt = buildString {
+                                        if (!systemPrompt.isNullOrBlank()) {
+                                            append(systemPrompt)
+                                        }
+                                        append(outcome.modelContextBlock)
+                                    }
                                 }
                             } else {
                                 preSearchBlocks = emptyList()
