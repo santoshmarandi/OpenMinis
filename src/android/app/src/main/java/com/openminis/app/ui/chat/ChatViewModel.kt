@@ -10764,8 +10764,8 @@ class ChatViewModel(
                                     thinkingLevel = turnThinking,
                                 )
                             }
-                            suspend fun updatePreSearchBubble(blocks: List<AssistantBlock>) {
-                                withContext(Dispatchers.Main) {
+                            fun updatePreSearchBubble(blocks: List<AssistantBlock>) {
+                                viewModelScope.launch(Dispatchers.Main) {
                                     val cur = _messages.value
                                     val idx = cur.indexOfFirst { it.id == msgId }
                                     if (idx >= 0) {
@@ -10784,7 +10784,7 @@ class ChatViewModel(
                                     provider = provider,
                                     thinkingLevel = turnThinking,
                                     browserTabPool = browserTabPool,
-                                    browserOwnerId = browserOwnerId,
+                                    browserOwnerId = browserOwnerId ?: "presearch",
                                     preThinkBlockId = preThinkId,
                                     searchBlockId = searchBlockId,
                                     startedAtMs = startedAt,
