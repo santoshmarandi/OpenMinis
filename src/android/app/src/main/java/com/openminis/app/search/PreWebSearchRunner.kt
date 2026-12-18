@@ -34,7 +34,7 @@ object PreWebSearchRunner {
 
     private const val STAGE1_TIMEOUT_MS = 25_000L
     private const val VERIFY_TIMEOUT_MS = 25_000L
-    private const val MAX_ROUNDS = 3
+    private const val MAX_ROUNDS = 2
 
     suspend fun run(
         context: Context,
@@ -298,12 +298,13 @@ object PreWebSearchRunner {
         }
 
         val systemPrompt =
-            "You are in the Verification stage. Think carefully and verify whether the retrieved web evidence accurately and completely answers the user's request. " +
-                "Check for missing details, wrong versions, outdated facts, or contradictions. " +
+            "You are in the Verification stage. Verify whether the retrieved web evidence is relevant and sufficient to accurately answer the user's request. " +
+                "If the retrieved results already contain clear, relevant facts that answer the user's question, output VERIFIED: YES. " +
+                "Output VERIFIED: NO ONLY if the results are off-topic, missing the core answer, or clearly contradictory. " +
                 "At the end of your output, include these exact lines:\n" +
                 "VERIFIED: YES or NO\n" +
-                "REASON: <1 concise sentence explaining why it is verified or what is missing>\n" +
-                "If VERIFIED is NO, also include 1-2 improved queries:\n" +
+                "REASON: <1 concise sentence>\n" +
+                "If VERIFIED is NO, also include 1 improved query:\n" +
                 "NEXT_QUERY: <refined search query>\n" +
                 "Do NOT write the final user answer yet."
 
