@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 enum class WebSearchProvider(val id: String, val displayName: String) {
+    INBUILT_BROWSER("inbuilt_browser", "Minis Inbuilt Browser (Default)"),
     DUCKDUCKGO("duckduckgo", "DuckDuckGo (Free, No Key)"),
     TAVILY("tavily", "Tavily API"),
     BRAVE("brave", "Brave Search API"),
@@ -13,7 +14,7 @@ enum class WebSearchProvider(val id: String, val displayName: String) {
 
     companion object {
         fun fromId(id: String?): WebSearchProvider =
-            entries.firstOrNull { it.id == id } ?: DUCKDUCKGO
+            entries.firstOrNull { it.id == id } ?: INBUILT_BROWSER
     }
 }
 
@@ -53,7 +54,7 @@ object WebSearchSettings {
     }
 
     fun getProvider(context: Context): WebSearchProvider =
-        WebSearchProvider.fromId(prefs(context).getString(KEY_PROVIDER, WebSearchProvider.DUCKDUCKGO.id))
+        WebSearchProvider.fromId(prefs(context).getString(KEY_PROVIDER, WebSearchProvider.INBUILT_BROWSER.id))
 
     fun setProvider(context: Context, provider: WebSearchProvider) {
         prefs(context).edit().putString(KEY_PROVIDER, provider.id).apply()

@@ -1,6 +1,9 @@
 package com.openminis.app.search
 
 import android.content.Context
+import com.openminis.app.browser.BrowserAction
+import com.openminis.app.browser.BrowserActionInput
+import com.openminis.app.browser.BrowserTabPool
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -71,10 +74,12 @@ object PreWebSearchService {
         context: Context,
         query: String,
         maxResults: Int = 5,
+        browserTabPool: BrowserTabPool? = null,
+        browserOwnerId: String = "presearch",
     ): WebSearchResult = withContext(Dispatchers.IO) {
         val cleanQuery = query.trim()
         if (cleanQuery.isEmpty()) {
-            return@withContext WebSearchResult(cleanQuery, WebSearchProvider.DUCKDUCKGO, emptyList(), "Empty query")
+            return@withContext WebSearchResult(cleanQuery, WebSearchProvider.INBUILT_BROWSER, emptyList(), "Empty query")
         }
 
         val preferred = WebSearchSettings.getProvider(context)
@@ -88,6 +93,14 @@ object PreWebSearchService {
 
         try {
             items = when (preferred) {
+                WebSearchProvider.INBUILT_BROWSER -> {
+                    if (browserTabPool != null) {
+                        searchWithInbuiltBrowser(cleanQuery, maxResults, fetchPages, browserTabPool, browserOwnerId)
+                    } else {
+                        usedProvider = WebSearchProvider.DUCKDUCKGO
+                        searchDuckDuckGo(cleanQuery, maxResults)
+                    }
+                }
                 WebSearchProvider.TAVILY -> {
                     if (apiKey.isNotBlank()) searchTavily(cleanQuery, apiKey, maxResults)
                     else {
@@ -113,7 +126,7 @@ object PreWebSearchService {
             }
         } catch (e: Exception) {
             lastError = e.message
-            // Graceful fallback to DuckDuckGo if a configured provider failed
+            // Graceful fallback to DuckDuckGo HTTP if the primary provider failed
             if (usedProvider != WebSearchProvider.DUCKDUCKGO) {
                 try {
                     usedProvider = WebSearchProvider.DUCKDUCKGO
@@ -125,7 +138,10 @@ object PreWebSearchService {
             }
         }
 
-        if (fetchPages && items.isNotEmpty() && usedProvider != WebSearchProvider.TAVILY) {
+        if (fetchPages && items.isNotEmpty() &&
+            usedProvider != WebSearchProvider.TAVILY &&
+            usedProvider != WebSearchProvider.INBUILT_BROWSER
+        ) {
             items = enrichWithPageExcerpts(items, maxPages = 2)
         }
 
@@ -135,6 +151,96 @@ object PreWebSearchService {
             items = items,
             error = if (items.isEmpty()) lastError else null,
         )
+    }
+
+    private suspend fun searchWithInbuiltBrowser(
+        query: String,
+        maxResults: Int,
+        fetchPages: Boolean,
+        browserTabPool: BrowserTabPool,
+        browserOwnerId: String,
+    ): List<WebSearchItem> {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val searchUrl = "https://html.duckduckgo.com/html/?q=$encoded"
+        val nav = browserTabPool.execute(
+            BrowserActionInput(action = BrowserAction.NAVIGATE, url = searchUrl),
+            owner = browserOwnerId,
+        )
+        if (!nav.success) {
+            throw IllegalStateException("Inbuilt browser navigate failed: ${nav.text}")
+        }
+
+        val extractJs = """
+            (function() {
+              const out = [];
+              const links = document.querySelectorAll('a.result__a');
+              const snippets = document.querySelectorAll('.result__snippet');
+              for (let i = 0; i < links.length && out.length < $maxResults; i++) {
+                let href = links[i].getAttribute('href') || '';
+                const m = href.match(/[?&]uddg=([^&]+)/);
+                if (m) {
+                  try { href = decodeURIComponent(m[1]); } catch (_) {}
+                }
+                if (!href || href.includes('duckduckgo.com/y.js')) continue;
+                if (href.startsWith('//')) href = 'https:' + href;
+                const title = (links[i].innerText || '').trim();
+                const snippet = snippets[i] ? (snippets[i].innerText || '').trim() : '';
+                if (title && href.startsWith('http')) {
+                  out.push({ title, url: href, snippet });
+                }
+              }
+              return JSON.stringify(out);
+            })();
+        """.trimIndent()
+
+        val jsRes = browserTabPool.execute(
+            BrowserActionInput(action = BrowserAction.EXECUTE_JS, script = extractJs),
+            owner = browserOwnerId,
+        )
+        if (!jsRes.success || jsRes.text.isBlank()) {
+            return emptyList()
+        }
+
+        val parsed = runCatching {
+            val raw = jsRes.text.trim()
+            val arrJson = if (raw.startsWith("[")) raw else raw.substringAfter("[").let { "[$it" }
+            val arr = JSONArray(arrJson)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val title = o.optString("title", "").trim()
+                    val url = o.optString("url", "").trim()
+                    val snippet = o.optString("snippet", "").trim()
+                    if (title.isNotEmpty() && url.isNotEmpty()) {
+                        add(WebSearchItem(title = title, url = url, snippet = snippet))
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+
+        if (!fetchPages || parsed.isEmpty()) return parsed
+
+        return parsed.mapIndexed { idx, item ->
+            if (idx < 2 && item.url.startsWith("http")) {
+                val excerpt = withTimeoutOrNull(7000L) {
+                    runCatching {
+                        val open = browserTabPool.execute(
+                            BrowserActionInput(action = BrowserAction.NAVIGATE, url = item.url),
+                            owner = browserOwnerId,
+                        )
+                        if (!open.success) return@runCatching ""
+                        val readable = browserTabPool.execute(
+                            BrowserActionInput(action = BrowserAction.GET_READABLE),
+                            owner = browserOwnerId,
+                        )
+                        if (readable.success) readable.text.trim().take(1200) else ""
+                    }.getOrDefault("")
+                }.orEmpty()
+                item.copy(pageExcerpt = excerpt)
+            } else {
+                item
+            }
+        }
     }
 
     private fun searchDuckDuckGo(query: String, maxResults: Int): List<WebSearchItem> {

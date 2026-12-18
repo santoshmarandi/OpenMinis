@@ -60,4 +60,19 @@ class PreWebSearchServiceTest {
         val thoughts = PreWebSearchRunner.extractInitialThoughts("", raw)
         assertEquals("Need to verify current price.", thoughts)
     }
+
+    @Test
+    fun parseVerificationResult_extractsNoAndNextQuery() {
+        val raw = """
+            The snippet only shows 2024 specs, not 2026 pricing.
+            VERIFIED: NO
+            REASON: Missing current 2026 pricing details.
+            NEXT_QUERY: Qwen3 Coder 35B API pricing 2026
+        """.trimIndent()
+
+        val res = PreWebSearchRunner.parseVerificationResult("", raw)
+        assertFalse(res.verified)
+        assertEquals("Missing current 2026 pricing details.", res.reason)
+        assertEquals(listOf("Qwen3 Coder 35B API pricing 2026"), res.nextQueries)
+    }
 }

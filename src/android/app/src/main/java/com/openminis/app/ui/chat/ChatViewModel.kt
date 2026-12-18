@@ -10783,6 +10783,8 @@ class ChatViewModel(
                                     recentHistory = agentHistory.dropLast(1),
                                     provider = provider,
                                     thinkingLevel = turnThinking,
+                                    browserTabPool = browserTabPool,
+                                    browserOwnerId = browserOwnerId,
                                     preThinkBlockId = preThinkId,
                                     searchBlockId = searchBlockId,
                                     startedAtMs = startedAt,

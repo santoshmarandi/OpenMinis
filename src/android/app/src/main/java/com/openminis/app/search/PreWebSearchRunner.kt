@@ -1,6 +1,7 @@
 package com.openminis.app.search
 
 import android.content.Context
+import com.openminis.app.browser.BrowserTabPool
 import com.openminis.app.data.model.LLMMessage
 import com.openminis.app.data.model.LLMStreamChunk
 import com.openminis.app.data.model.ThinkingLevel
@@ -19,18 +20,21 @@ data class PreSearchOutcome(
 )
 
 /**
- * Orchestrates the 3-stage "Think -> Web Search -> Think & Answer" pipeline:
- * 1. Stage 1 (Initial Thinking): The model reasons about the user's question and
- *    plans 1-2 crisp web search queries (`SEARCH_QUERY: ...`).
- * 2. Stage 2 (Web Search): Searches the web via [PreWebSearchService] and fetches
- *    top readable page excerpts.
- * 3. Stage 3 (Grounded Thinking & Answer): Injects initial thoughts + retrieved web
- *    results + grounded thinking instructions into the main agent loop so even small
- *    or quantized models think over verified facts before answering.
+ * Orchestrates the self-verifying pipeline:
+ * 1. Initial Thinking & Search Planning (`thinkBeforeSearch`)
+ * 2. Web Search using Minis' inbuilt browser (`BrowserTabPool`)
+ * 3. Thinking & Verification (`verifyRetrievedEvidence`) — checks if the retrieved
+ *    information accurately & completely answers the user's request. If not,
+ *    repeats the think -> browser search -> verify loop (up to [MAX_ROUNDS]) with
+ *    refined queries until verified.
+ * 4. Injects verified evidence + thinking summary into the main agent loop for
+ *    the final high-quality answer.
  */
 object PreWebSearchRunner {
 
     private const val STAGE1_TIMEOUT_MS = 25_000L
+    private const val VERIFY_TIMEOUT_MS = 25_000L
+    private const val MAX_ROUNDS = 3
 
     suspend fun run(
         context: Context,
@@ -38,6 +42,8 @@ object PreWebSearchRunner {
         recentHistory: List<LLMMessage>,
         provider: LLMProvider,
         thinkingLevel: ThinkingLevel = ThinkingLevel.MEDIUM,
+        browserTabPool: BrowserTabPool? = null,
+        browserOwnerId: String = "presearch",
         preThinkBlockId: String = "prethink_${System.currentTimeMillis()}",
         searchBlockId: String = "presearch_${System.currentTimeMillis()}",
         startedAtMs: Long = System.currentTimeMillis(),
@@ -48,41 +54,102 @@ object PreWebSearchRunner {
         val trimmed = userText.trim()
         if (trimmed.isEmpty()) return null
 
-        // Stage 1: Initial Thinking & Search Planning
+        val accumulatedThoughts = StringBuilder()
+        val combinedItems = mutableListOf<WebSearchItem>()
+        val seenUrls = mutableSetOf<String>()
+        val allQueries = mutableListOf<String>()
+        var usedProvider = WebSearchSettings.getProvider(context)
+        var lastError: String? = null
+        var verificationNote = ""
+        var verified = false
+
+        // Round 1: Initial Thinking & Search Planning
         val stage1 = thinkBeforeSearch(
             userText = trimmed,
             recentHistory = recentHistory,
             provider = provider,
             thinkingLevel = thinkingLevel,
-            onThinkDelta = onPreThinkUpdate,
+            onThinkDelta = { delta ->
+                onPreThinkUpdate(delta)
+            },
         )
+        if (stage1.thoughts.isNotBlank()) {
+            accumulatedThoughts.append("[Round 1 - Initial Thinking]\n").append(stage1.thoughts)
+        }
 
-        val queries = stage1.queries.ifEmpty {
+        var pendingQueries = stage1.queries.ifEmpty {
             listOf(trimmed.replace('\n', ' ').trim().take(160))
         }
-        val primaryQuery = queries.first()
-        onSearchStart(primaryQuery)
 
-        // Stage 2: Web Search (run up to 2 planned queries, deduplicate by URL)
         val searchStartedAt = System.currentTimeMillis()
-        val combinedItems = mutableListOf<WebSearchItem>()
-        val seenUrls = mutableSetOf<String>()
-        var usedProvider = WebSearchProvider.DUCKDUCKGO
-        var lastError: String? = null
 
-        for (q in queries.take(2)) {
-            val res = PreWebSearchService.search(context, q, maxResults = 4)
-            usedProvider = res.providerUsed
-            if (res.error != null) lastError = res.error
-            for (item in res.items) {
-                if (seenUrls.add(item.url) && combinedItems.size < 6) {
-                    combinedItems.add(item)
+        for (round in 1..MAX_ROUNDS) {
+            val roundLabel = if (round == 1) "" else " (Retry $round/$MAX_ROUNDS)"
+            onSearchStart("${pendingQueries.first()}$roundLabel")
+
+            for (q in pendingQueries.take(2)) {
+                if (q !in allQueries) allQueries.add(q)
+                val res = PreWebSearchService.search(
+                    context = context,
+                    query = q,
+                    maxResults = 4,
+                    browserTabPool = browserTabPool,
+                    browserOwnerId = browserOwnerId,
+                )
+                usedProvider = res.providerUsed
+                if (res.error != null) lastError = res.error
+                for (item in res.items) {
+                    if (seenUrls.add(item.url) && combinedItems.size < 8) {
+                        combinedItems.add(item)
+                    }
                 }
             }
+
+            // Think & Verify whether retrieved sources accurately answer the user's request
+            val verification = verifyRetrievedEvidence(
+                userText = trimmed,
+                recentHistory = recentHistory,
+                items = combinedItems,
+                round = round,
+                maxRounds = MAX_ROUNDS,
+                provider = provider,
+                thinkingLevel = thinkingLevel,
+                onThinkDelta = { vDelta ->
+                    val combinedPreview = buildString {
+                        if (accumulatedThoughts.isNotEmpty()) {
+                            append(accumulatedThoughts)
+                            append("\n\n")
+                        }
+                        append("[Round $round - Verifying Answer]\n")
+                        append(vDelta)
+                    }
+                    onPreThinkUpdate(combinedPreview)
+                },
+            )
+
+            if (verification.thoughts.isNotBlank()) {
+                if (accumulatedThoughts.isNotEmpty()) accumulatedThoughts.append("\n\n")
+                accumulatedThoughts.append("[Round $round - Verification]\n").append(verification.thoughts)
+            }
+            verificationNote = verification.reason
+            verified = verification.verified
+
+            if (verified || round >= MAX_ROUNDS || verification.nextQueries.isEmpty()) {
+                break
+            }
+
+            // Not verified yet: loop again with refined queries
+            val freshQueries = verification.nextQueries.filter { it !in allQueries }
+            pendingQueries = freshQueries.ifEmpty { verification.nextQueries }
+        }
+
+        val finalThoughts = accumulatedThoughts.toString().take(3200)
+        if (finalThoughts.isNotBlank()) {
+            onPreThinkUpdate(finalThoughts)
         }
 
         val combinedResult = WebSearchResult(
-            query = queries.joinToString(" | "),
+            query = allQueries.joinToString(" | "),
             providerUsed = usedProvider,
             items = combinedItems,
             error = if (combinedItems.isEmpty()) lastError else null,
@@ -93,6 +160,7 @@ object PreWebSearchRunner {
             put("query", combinedResult.query)
             put("provider", combinedResult.providerUsed.id)
             put("count", combinedResult.items.size)
+            put("verified", verified)
             val arr = JSONArray()
             for (item in combinedResult.items) {
                 arr.put(JSONObject().apply {
@@ -110,7 +178,8 @@ object PreWebSearchRunner {
             content = buildUiSummary(combinedResult),
             toolStatus = if (combinedResult.items.isNotEmpty()) ToolBlockStatus.SUCCESS else ToolBlockStatus.FAILED,
             toolTitle = if (combinedResult.items.isNotEmpty()) {
-                "Searched ${combinedResult.items.size} sources"
+                val badge = if (verified) "Verified · " else ""
+                "${badge}Searched ${combinedResult.items.size} sources"
             } else {
                 "Web search: no results"
             },
@@ -121,12 +190,12 @@ object PreWebSearchRunner {
         )
 
         val uiBlocks = buildList {
-            if (stage1.thoughts.isNotBlank()) {
+            if (finalThoughts.isNotBlank()) {
                 add(
                     AssistantBlock(
                         id = preThinkBlockId,
                         kind = "thinking",
-                        content = stage1.thoughts,
+                        content = finalThoughts,
                         durationMs = (searchStartedAt - startedAtMs).coerceAtLeast(1L),
                         startTimeMs = startedAtMs,
                     ),
@@ -135,8 +204,7 @@ object PreWebSearchRunner {
             add(searchBlock)
         }
 
-        // Stage 3 context: initial thoughts + web search results + grounded thinking instructions
-        val modelContextBlock = buildModelContext(combinedResult, stage1.thoughts)
+        val modelContextBlock = buildModelContext(combinedResult, finalThoughts, verified, verificationNote)
         return PreSearchOutcome(
             result = combinedResult,
             modelContextBlock = modelContextBlock,
@@ -149,6 +217,13 @@ object PreWebSearchRunner {
         val queries: List<String>,
     )
 
+    internal data class VerificationResult(
+        val verified: Boolean,
+        val reason: String,
+        val thoughts: String,
+        val nextQueries: List<String>,
+    )
+
     private suspend fun thinkBeforeSearch(
         userText: String,
         recentHistory: List<LLMMessage>,
@@ -156,48 +231,120 @@ object PreWebSearchRunner {
         thinkingLevel: ThinkingLevel,
         onThinkDelta: suspend (String) -> Unit,
     ): Stage1Plan {
-        val thinkSb = StringBuilder()
-        val textSb = StringBuilder()
-
-        val contextTurns = recentHistory.takeLast(4).mapNotNull { msg ->
-            val roleLabel = when (msg.role) {
-                LLMMessage.Role.USER -> "User"
-                LLMMessage.Role.ASSISTANT -> "Assistant"
-                else -> null
-            } ?: return@mapNotNull null
-            val text = msg.content.trim().take(240)
-            if (text.isEmpty()) null else "$roleLabel: $text"
-        }.joinToString("\n")
-
+        val contextTurns = formatRecentTurns(recentHistory)
         val prompt = buildString {
             if (contextTurns.isNotEmpty()) {
-                append("Recent conversation:\n")
-                append(contextTurns)
-                append("\n\n")
+                append("Recent conversation:\n").append(contextTurns).append("\n\n")
             }
-            append("Latest user request:\n")
-            append(userText.take(1000))
+            append("Latest user request:\n").append(userText.take(1000))
         }
 
-        val effectiveLevel = if (thinkingLevel.isEnabled) thinkingLevel else ThinkingLevel.MEDIUM
         val systemPrompt =
             "You are in Stage 1 (Initial Thinking & Web Search Planning). " +
                 "First, think step-by-step about what the user is asking, what facts or recent details could be missing or uncertain in your own weights, and what needs to be verified on the web. " +
                 "Then, at the end of your output, write 1 or 2 concise web search queries, each on its own line starting strictly with `SEARCH_QUERY: `. " +
                 "Do NOT write the final answer yet."
 
-        withTimeoutOrNull(STAGE1_TIMEOUT_MS) {
+        val (thinkText, rawText) = streamThinkingCall(
+            prompt = prompt,
+            systemPrompt = systemPrompt,
+            provider = provider,
+            thinkingLevel = thinkingLevel,
+            timeoutMs = STAGE1_TIMEOUT_MS,
+            maxTokens = 512,
+            onThinkDelta = onThinkDelta,
+        )
+
+        val thoughts = extractInitialThoughts(thinkText, rawText)
+        val queries = extractPlannedQueries(rawText)
+        return Stage1Plan(thoughts = thoughts, queries = queries)
+    }
+
+    private suspend fun verifyRetrievedEvidence(
+        userText: String,
+        recentHistory: List<LLMMessage>,
+        items: List<WebSearchItem>,
+        round: Int,
+        maxRounds: Int,
+        provider: LLMProvider,
+        thinkingLevel: ThinkingLevel,
+        onThinkDelta: suspend (String) -> Unit,
+    ): VerificationResult {
+        if (items.isEmpty()) {
+            return VerificationResult(
+                verified = false,
+                reason = "No web results retrieved in round $round.",
+                thoughts = "No sources found; retrying with a broader search query.",
+                nextQueries = listOf(userText.replace('\n', ' ').trim().take(100)),
+            )
+        }
+
+        val evidenceSummary = buildString {
+            items.forEachIndexed { idx, item ->
+                append("[${idx + 1}] ${item.title}\nURL: ${item.url}\n")
+                if (item.snippet.isNotBlank()) append("Snippet: ${item.snippet.take(350)}\n")
+                if (item.pageExcerpt.isNotBlank()) append("Excerpt: ${item.pageExcerpt.take(550)}\n")
+                append("\n")
+            }
+        }
+
+        val contextTurns = formatRecentTurns(recentHistory)
+        val prompt = buildString {
+            if (contextTurns.isNotEmpty()) {
+                append("Recent conversation:\n").append(contextTurns).append("\n\n")
+            }
+            append("User request:\n").append(userText.take(800)).append("\n\n")
+            append("Retrieved web evidence (Round $round/$maxRounds):\n").append(evidenceSummary)
+        }
+
+        val systemPrompt =
+            "You are in the Verification stage. Think carefully and verify whether the retrieved web evidence accurately and completely answers the user's request. " +
+                "Check for missing details, wrong versions, outdated facts, or contradictions. " +
+                "At the end of your output, include these exact lines:\n" +
+                "VERIFIED: YES or NO\n" +
+                "REASON: <1 concise sentence explaining why it is verified or what is missing>\n" +
+                "If VERIFIED is NO, also include 1-2 improved queries:\n" +
+                "NEXT_QUERY: <refined search query>\n" +
+                "Do NOT write the final user answer yet."
+
+        val (thinkText, rawText) = streamThinkingCall(
+            prompt = prompt,
+            systemPrompt = systemPrompt,
+            provider = provider,
+            thinkingLevel = thinkingLevel,
+            timeoutMs = VERIFY_TIMEOUT_MS,
+            maxTokens = 512,
+            onThinkDelta = onThinkDelta,
+        )
+
+        return parseVerificationResult(thinkText, rawText)
+    }
+
+    private suspend fun streamThinkingCall(
+        prompt: String,
+        systemPrompt: String,
+        provider: LLMProvider,
+        thinkingLevel: ThinkingLevel,
+        timeoutMs: Long,
+        maxTokens: Int,
+        onThinkDelta: suspend (String) -> Unit,
+    ): Pair<String, String> {
+        val thinkSb = StringBuilder()
+        val textSb = StringBuilder()
+        val effectiveLevel = if (thinkingLevel.isEnabled) thinkingLevel else ThinkingLevel.MEDIUM
+
+        withTimeoutOrNull(timeoutMs) {
             runCatching {
                 var lastEmitLen = 0
                 provider.streamMessage(
                     messages = listOf(LLMMessage(role = LLMMessage.Role.USER, content = prompt)),
                     systemPrompt = systemPrompt,
-                    maxTokens = 512,
+                    maxTokens = maxTokens,
                     temperature = 0.2,
                     tools = emptyList(),
                     thinkingLevel = effectiveLevel,
                 ).catch {
-                    // Swallow stream error and fall back gracefully to direct query
+                    // Graceful fallback
                 }.collect { chunk ->
                     when (chunk) {
                         is LLMStreamChunk.ThinkingDelta -> {
@@ -229,14 +376,47 @@ object PreWebSearchRunner {
                 }
             }
         }
+        return thinkSb.toString() to textSb.toString()
+    }
 
-        val rawText = textSb.toString()
-        val thoughts = extractInitialThoughts(thinkSb.toString(), rawText)
-        if (thoughts.isNotBlank()) {
-            onThinkDelta(thoughts)
-        }
-        val queries = extractPlannedQueries(rawText)
-        return Stage1Plan(thoughts = thoughts, queries = queries)
+    private fun formatRecentTurns(recentHistory: List<LLMMessage>): String =
+        recentHistory.takeLast(4).mapNotNull { msg ->
+            val roleLabel = when (msg.role) {
+                LLMMessage.Role.USER -> "User"
+                LLMMessage.Role.ASSISTANT -> "Assistant"
+                else -> null
+            } ?: return@mapNotNull null
+            val text = msg.content.trim().take(240)
+            if (text.isEmpty()) null else "$roleLabel: $text"
+        }.joinToString("\n")
+
+    internal fun parseVerificationResult(thinkingStream: String, rawText: String): VerificationResult {
+        val verifiedMatch = Regex("""(?im)^VERIFIED:\s*(YES|NO)\b""").find(rawText)
+        val verified = verifiedMatch?.groupValues?.get(1)?.equals("YES", ignoreCase = true) ?: true
+        val reason = Regex("""(?im)^REASON:\s*(.+)$""").find(rawText)?.groupValues?.get(1)?.trim().orEmpty()
+        val nextQueries = Regex("""(?im)^NEXT_QUERY:\s*(.+)$""").findAll(rawText)
+            .map { it.groupValues[1].trim().trim('"', '\'', '`').take(140) }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(2)
+            .toList()
+
+        val cleanedText = rawText
+            .lineSequence()
+            .filterNot {
+                val t = it.trimStart()
+                t.startsWith("VERIFIED:", ignoreCase = true) ||
+                    t.startsWith("REASON:", ignoreCase = true) ||
+                    t.startsWith("NEXT_QUERY:", ignoreCase = true)
+            }
+            .joinToString("\n")
+        val thoughts = extractInitialThoughts(thinkingStream, cleanedText)
+        return VerificationResult(
+            verified = verified,
+            reason = reason,
+            thoughts = thoughts,
+            nextQueries = nextQueries,
+        )
     }
 
     internal fun extractPlannedQueries(rawText: String): List<String> {
@@ -265,12 +445,17 @@ object PreWebSearchRunner {
         }.take(1600)
     }
 
-    private fun buildModelContext(result: WebSearchResult, initialThoughts: String): String {
+    private fun buildModelContext(
+        result: WebSearchResult,
+        initialThoughts: String,
+        verified: Boolean,
+        verificationNote: String,
+    ): String {
         return buildString {
             if (initialThoughts.isNotBlank()) {
-                append("\n\n<stage1_initial_thinking>\n")
+                append("\n\n<pre_search_and_verification_thinking>\n")
                 append(initialThoughts)
-                append("\n</stage1_initial_thinking>")
+                append("\n</pre_search_and_verification_thinking>")
             }
             if (result.items.isEmpty()) {
                 append("\n\n<web_search_attempt query=\"${result.query.replace("\"", "'")}\" status=\"no_results\"")
@@ -282,7 +467,11 @@ object PreWebSearchRunner {
                 append("Web search returned no results. Re-think carefully step-by-step and be transparent about any uncertainty rather than guessing facts.\n")
                 append("</grounded_thinking_instructions>")
             } else {
-                append("\n\n<web_search_results query=\"${result.query.replace("\"", "'")}\" provider=\"${result.providerUsed.id}\">\n")
+                append("\n\n<web_search_results query=\"${result.query.replace("\"", "'")}\" provider=\"${result.providerUsed.id}\" verified=\"$verified\"")
+                if (verificationNote.isNotBlank()) {
+                    append(" verification_note=\"${verificationNote.replace("\"", "'")}\"")
+                }
+                append(">\n")
                 result.items.forEachIndexed { index, item ->
                     val n = index + 1
                     append("[$n] ${item.title}\n")
@@ -297,11 +486,11 @@ object PreWebSearchRunner {
                 }
                 append("</web_search_results>\n")
                 append("<grounded_thinking_instructions>\n")
-                append("Stage 3 (Grounded Thinking & Final Answer): Review your <stage1_initial_thinking> alongside the <web_search_results> above. Think step-by-step:\n")
+                append("Final Stage (Grounded Thinking & Answer): Review <pre_search_and_verification_thinking> and the verified <web_search_results> above. Think step-by-step:\n")
                 append("1. Verify key facts, dates, APIs, or numbers directly against the retrieved sources.\n")
-                append("2. Correct any assumptions from Stage 1 that conflict with the retrieved evidence.\n")
-                append("3. Synthesize an intelligent, accurate, high-quality answer. Cite relevant sources inline (e.g. [1], [2]) or with links.\n")
-                append("4. If the retrieved results are incomplete, clearly state what is verified and what remains uncertain—never fabricate details.\n")
+                append("2. Fix any gaps or assumptions identified during verification.\n")
+                append("3. Synthesize an intelligent, accurate, high-quality answer tailored to the user's request. Cite relevant sources inline (e.g. [1], [2]) or with links.\n")
+                append("4. If anything remains uncertain even after retries, state it clearly—never fabricate details.\n")
                 append("</grounded_thinking_instructions>")
             }
         }
