@@ -75,4 +75,17 @@ class PreWebSearchServiceTest {
         assertEquals("Missing current 2026 pricing details.", res.reason)
         assertEquals(listOf("Qwen3 Coder 35B API pricing 2026"), res.nextQueries)
     }
+
+    @Test
+    fun extractStage1Plan_respectsNeedSearchNoAndYes() {
+        val noRaw = "<think>Simple greeting, no search needed.</think>\nNEED_SEARCH: NO"
+        val noPlan = PreWebSearchRunner.extractStage1Plan("", noRaw)
+        assertFalse(noPlan.needSearch)
+        assertTrue(noPlan.queries.isEmpty())
+
+        val yesRaw = "<think>Need current Dhanbad weather.</think>\nNEED_SEARCH: YES\nSEARCH_QUERY: Dhanbad weather today"
+        val yesPlan = PreWebSearchRunner.extractStage1Plan("", yesRaw)
+        assertTrue(yesPlan.needSearch)
+        assertEquals(listOf("Dhanbad weather today"), yesPlan.queries)
+    }
 }

@@ -63,7 +63,7 @@ object PreWebSearchRunner {
         var verificationNote = ""
         var verified = false
 
-        // Round 1: Initial Thinking & Search Planning
+        // Round 1: Initial Thinking & Model Search Decision
         val stage1 = thinkBeforeSearch(
             userText = trimmed,
             recentHistory = recentHistory,
@@ -73,6 +73,33 @@ object PreWebSearchRunner {
                 onPreThinkUpdate(delta)
             },
         )
+
+        if (!stage1.needSearch) {
+            val directBlocks = buildList {
+                if (stage1.thoughts.isNotBlank()) {
+                    add(
+                        AssistantBlock(
+                            id = preThinkBlockId,
+                            kind = "thinking",
+                            content = stage1.thoughts,
+                            durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L),
+                            startTimeMs = startedAtMs,
+                        ),
+                    )
+                }
+            }
+            val directContext = if (stage1.thoughts.isNotBlank()) {
+                "\n\n<stage1_initial_thinking>\n${stage1.thoughts}\n</stage1_initial_thinking>"
+            } else {
+                ""
+            }
+            return PreSearchOutcome(
+                result = WebSearchResult("", usedProvider, emptyList()),
+                modelContextBlock = directContext,
+                uiBlocks = directBlocks,
+            )
+        }
+
         if (stage1.thoughts.isNotBlank()) {
             accumulatedThoughts.append("[Round 1 - Initial Thinking]\n").append(stage1.thoughts)
         }
@@ -213,6 +240,7 @@ object PreWebSearchRunner {
     }
 
     internal data class Stage1Plan(
+        val needSearch: Boolean,
         val thoughts: String,
         val queries: List<String>,
     )
@@ -240,10 +268,14 @@ object PreWebSearchRunner {
         }
 
         val systemPrompt =
-            "You are in Stage 1 (Initial Thinking & Web Search Planning). " +
-                "Think step-by-step about what the user wrote and what information, best practices, or facts from the web will help craft the best, most thoughtful response (even for greetings, plan a query about how to respond best or relevant context). " +
-                "Then, at the end of your output, write 1 or 2 concise web search queries directly relevant to answering the user's message, each on its own line starting strictly with `SEARCH_QUERY: `. " +
-                "Do NOT write the final answer yet."
+            "You are in Stage 1 (Initial Thinking & Search Decision). " +
+                "Think step-by-step about the user's message and decide whether you need web search:\n" +
+                "- If you already have a complete, accurate, satisfied answer from your own knowledge (e.g. casual greetings, simple conversation, timeless concepts, or facts you are 100% certain about), end with:\n" +
+                "NEED_SEARCH: NO\n" +
+                "- If you need up-to-date facts, local/real-time info, docs, or are even slightly uncertain, end with:\n" +
+                "NEED_SEARCH: YES\n" +
+                "SEARCH_QUERY: <1-2 concise web search queries, each on its own line>\n" +
+                "Do NOT write the final user answer yet."
 
         val (thinkText, rawText) = streamThinkingCall(
             prompt = prompt,
@@ -255,9 +287,22 @@ object PreWebSearchRunner {
             onThinkDelta = onThinkDelta,
         )
 
-        val thoughts = extractInitialThoughts(thinkText, rawText)
+        return extractStage1Plan(thinkText, rawText)
+    }
+
+    internal fun extractStage1Plan(thinkingStream: String, rawText: String): Stage1Plan {
         val queries = extractPlannedQueries(rawText)
-        return Stage1Plan(thoughts = thoughts, queries = queries)
+        val needMatch = Regex("""(?im)^NEED_SEARCH:\s*(YES|NO)\b""").find(rawText)
+        val needSearch = when {
+            needMatch != null -> needMatch.groupValues[1].equals("YES", ignoreCase = true) || queries.isNotEmpty()
+            else -> queries.isNotEmpty()
+        }
+        val cleanedRaw = rawText
+            .lineSequence()
+            .filterNot { it.trimStart().startsWith("NEED_SEARCH:", ignoreCase = true) }
+            .joinToString("\n")
+        val thoughts = extractInitialThoughts(thinkingStream, cleanedRaw)
+        return Stage1Plan(needSearch = needSearch, thoughts = thoughts, queries = queries)
     }
 
     private suspend fun verifyRetrievedEvidence(
