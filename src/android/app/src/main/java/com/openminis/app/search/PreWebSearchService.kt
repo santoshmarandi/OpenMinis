@@ -172,9 +172,9 @@ object PreWebSearchService {
     ): List<WebSearchItem> {
         val encoded = URLEncoder.encode(query, "UTF-8")
         val candidates = listOf(
+            "https://www.bing.com/search?q=$encoded",
             "https://html.duckduckgo.com/html/?q=$encoded",
             "https://lite.duckduckgo.com/lite/?q=$encoded",
-            "https://www.bing.com/search?q=$encoded",
         )
 
         val extractJs = """
@@ -194,11 +194,25 @@ object PreWebSearchService {
                 out.push({ title: title.trim(), url: href, snippet: (snippet || '').trim() });
               }
 
+              // Bing (desktop & mobile: <div class="b_algoheader"><a href="..."><h2>...</h2></a></div> or <h2><a>)
+              const bingItems = document.querySelectorAll('li.b_algo');
+              for (let i = 0; i < bingItems.length && out.length < $maxResults; i++) {
+                const a = bingItems[i].querySelector('.b_algoheader a, h2 a, a[href^="http"]');
+                const h2 = bingItems[i].querySelector('h2');
+                const p = bingItems[i].querySelector('.b_caption p, p');
+                if (a) {
+                  const title = h2 ? h2.innerText : a.innerText;
+                  pushItem(title, a.getAttribute('href') || '', p ? p.innerText : '');
+                }
+              }
+
               // DuckDuckGo HTML
-              const ddgLinks = document.querySelectorAll('a.result__a');
-              const ddgSnippets = document.querySelectorAll('.result__snippet');
-              for (let i = 0; i < ddgLinks.length && out.length < $maxResults; i++) {
-                pushItem(ddgLinks[i].innerText, ddgLinks[i].getAttribute('href') || '', ddgSnippets[i] ? ddgSnippets[i].innerText : '');
+              if (out.length === 0) {
+                const ddgLinks = document.querySelectorAll('a.result__a');
+                const ddgSnippets = document.querySelectorAll('.result__snippet');
+                for (let i = 0; i < ddgLinks.length && out.length < $maxResults; i++) {
+                  pushItem(ddgLinks[i].innerText, ddgLinks[i].getAttribute('href') || '', ddgSnippets[i] ? ddgSnippets[i].innerText : '');
+                }
               }
 
               // DuckDuckGo Lite
@@ -207,16 +221,6 @@ object PreWebSearchService {
                 const liteSnippets = document.querySelectorAll('td.result-snippet');
                 for (let i = 0; i < liteLinks.length && out.length < $maxResults; i++) {
                   pushItem(liteLinks[i].innerText, liteLinks[i].getAttribute('href') || '', liteSnippets[i] ? liteSnippets[i].innerText : '');
-                }
-              }
-
-              // Bing
-              if (out.length === 0) {
-                const bingItems = document.querySelectorAll('li.b_algo');
-                for (let i = 0; i < bingItems.length && out.length < $maxResults; i++) {
-                  const a = bingItems[i].querySelector('h2 a');
-                  const p = bingItems[i].querySelector('.b_caption p, p');
-                  if (a) pushItem(a.innerText, a.getAttribute('href') || '', p ? p.innerText : '');
                 }
               }
 
@@ -288,23 +292,70 @@ object PreWebSearchService {
     }
 
     private fun searchDuckDuckGo(query: String, maxResults: Int): List<WebSearchItem> {
-        val form = FormBody.Builder()
-            .add("q", query)
-            .add("kl", "wt-wt")
-            .build()
-        val request = Request.Builder()
-            .url("https://html.duckduckgo.com/html/")
-            .post(form)
+        val ddgItems = runCatching {
+            val form = FormBody.Builder()
+                .add("q", query)
+                .add("kl", "wt-wt")
+                .build()
+            val request = Request.Builder()
+                .url("https://html.duckduckgo.com/html/")
+                .post(form)
+                .header("User-Agent", USER_AGENT)
+                .header("Accept", "text/html,application/xhtml+xml")
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .build()
+
+            client.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) emptyList()
+                else parseDuckDuckGoHtml(resp.body?.string().orEmpty(), maxResults)
+            }
+        }.getOrDefault(emptyList())
+
+        if (ddgItems.isNotEmpty()) return ddgItems
+        return searchBingHttp(query, maxResults)
+    }
+
+    private fun searchBingHttp(query: String, maxResults: Int): List<WebSearchItem> {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val req = Request.Builder()
+            .url("https://www.bing.com/search?q=$encoded")
             .header("User-Agent", USER_AGENT)
             .header("Accept", "text/html,application/xhtml+xml")
             .header("Accept-Language", "en-US,en;q=0.9")
             .build()
-
-        client.newCall(request).execute().use { resp ->
-            if (!resp.isSuccessful) throw IllegalStateException("DuckDuckGo HTTP ${resp.code}")
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("Bing HTTP ${resp.code}")
             val html = resp.body?.string().orEmpty()
-            return parseDuckDuckGoHtml(html, maxResults)
+            return parseBingHtml(html, maxResults)
         }
+    }
+
+    internal fun parseBingHtml(html: String, maxResults: Int): List<WebSearchItem> {
+        val results = mutableListOf<WebSearchItem>()
+        val blockRegex = Regex(
+            """<li[^>]*class="[^"]*\bb_algo\b[^"]*"[^>]*>(.*?)</li>""",
+            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
+        )
+        val linkRegex = Regex(
+            """<a[^>]*href="(https?://[^"]+)"[^>]*>(.*?)</a>""",
+            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
+        )
+        val captionRegex = Regex(
+            """<p[^>]*>(.*?)</p>""",
+            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
+        )
+        for (bm in blockRegex.findAll(html)) {
+            if (results.size >= maxResults) break
+            val block = bm.groupValues[1]
+            val algoHeader = block.substringAfter("b_algoheader", block)
+            val lm = linkRegex.find(algoHeader) ?: linkRegex.find(block) ?: continue
+            val url = lm.groupValues[1].replace("&amp;", "&")
+            val title = cleanHtmlText(lm.groupValues[2])
+            if (title.isBlank() || url.isBlank()) continue
+            val snippet = captionRegex.find(block)?.let { cleanHtmlText(it.groupValues[1]) }.orEmpty()
+            results.add(WebSearchItem(title = title, url = url, snippet = snippet))
+        }
+        return results
     }
 
     internal fun parseDuckDuckGoHtml(html: String, maxResults: Int): List<WebSearchItem> {
