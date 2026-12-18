@@ -10742,20 +10742,17 @@ class ChatViewModel(
                         ) {
                             val startedAt = System.currentTimeMillis()
                             val msgId = "assistant_$startedAt"
-                            val blockId = "presearch_$startedAt"
-                            val runningBlock = AssistantBlock(
-                                id = blockId,
-                                kind = "tool_use",
-                                content = "",
-                                toolStatus = ToolBlockStatus.RUNNING,
-                                toolTitle = "Searching the web...",
-                                toolName = "web_search",
-                                toolArgs = """{"query":${escapeJson(modelBody.take(160))}}""",
+                            val preThinkId = "prethink_$startedAt"
+                            val searchBlockId = "presearch_$startedAt"
+                            val turnThinking = _thinkingLevel.value
+                            preSearchAssistantId = msgId
+                            val livePreThinkBlock = AssistantBlock(
+                                id = preThinkId,
+                                kind = "thinking",
+                                content = "Analyzing request & planning web search...",
                                 startTimeMs = startedAt,
                             )
-                            preSearchAssistantId = msgId
-                            preSearchBlocks = listOf(runningBlock)
-                            val turnThinking = _thinkingLevel.value
+                            preSearchBlocks = listOf(livePreThinkBlock)
                             withContext(Dispatchers.Main) {
                                 _messages.value = _messages.value + ChatMessage(
                                     id = msgId,
@@ -10767,21 +10764,76 @@ class ChatViewModel(
                                     thinkingLevel = turnThinking,
                                 )
                             }
+                            suspend fun updatePreSearchBubble(blocks: List<AssistantBlock>) {
+                                withContext(Dispatchers.Main) {
+                                    val cur = _messages.value
+                                    val idx = cur.indexOfFirst { it.id == msgId }
+                                    if (idx >= 0) {
+                                        val updated = cur.toMutableList()
+                                        updated[idx] = updated[idx].copy(toolBlocks = blocks)
+                                        _messages.value = updated
+                                    }
+                                }
+                            }
+                            var latestThoughts = ""
                             val outcome = runCatching {
                                 com.openminis.app.search.PreWebSearchRunner.run(
                                     context = context,
                                     userText = modelBody,
                                     recentHistory = agentHistory.dropLast(1),
                                     provider = provider,
-                                    blockId = blockId,
+                                    thinkingLevel = turnThinking,
+                                    preThinkBlockId = preThinkId,
+                                    searchBlockId = searchBlockId,
                                     startedAtMs = startedAt,
+                                    onPreThinkUpdate = { thoughts ->
+                                        latestThoughts = thoughts
+                                        updatePreSearchBubble(
+                                            listOf(
+                                                AssistantBlock(
+                                                    id = preThinkId,
+                                                    kind = "thinking",
+                                                    content = thoughts,
+                                                    startTimeMs = startedAt,
+                                                ),
+                                            ),
+                                        )
+                                    },
+                                    onSearchStart = { query ->
+                                        val blocks = buildList {
+                                            if (latestThoughts.isNotBlank()) {
+                                                add(
+                                                    AssistantBlock(
+                                                        id = preThinkId,
+                                                        kind = "thinking",
+                                                        content = latestThoughts,
+                                                        durationMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L),
+                                                        startTimeMs = startedAt,
+                                                    ),
+                                                )
+                                            }
+                                            add(
+                                                AssistantBlock(
+                                                    id = searchBlockId,
+                                                    kind = "tool_use",
+                                                    content = "",
+                                                    toolStatus = ToolBlockStatus.RUNNING,
+                                                    toolTitle = "Searching: ${query.take(60)}",
+                                                    toolName = "web_search",
+                                                    toolArgs = """{"query":${escapeJson(query)}}""",
+                                                    startTimeMs = System.currentTimeMillis(),
+                                                ),
+                                            )
+                                        }
+                                        updatePreSearchBubble(blocks)
+                                    },
                                 )
                             }.onFailure { err ->
                                 AppLogger.warning(TAG_STREAM, "[PreWebSearch] failed: ${err.message}")
                             }.getOrNull()
 
                             if (outcome != null) {
-                                preSearchBlocks = listOf(outcome.uiBlock)
+                                preSearchBlocks = outcome.uiBlocks
                                 effectiveSystemPrompt = buildString {
                                     if (!systemPrompt.isNullOrBlank()) {
                                         append(systemPrompt)

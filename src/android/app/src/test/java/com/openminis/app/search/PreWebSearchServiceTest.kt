@@ -1,6 +1,5 @@
 package com.openminis.app.search
 
-import com.openminis.app.data.model.LLMMessage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -41,10 +40,24 @@ class PreWebSearchServiceTest {
     }
 
     @Test
-    fun shouldRewriteQuery_handlesDirectVsFollowUpPrompts() {
-        assertFalse(PreWebSearchRunner.shouldRewriteQuery("Qwen3 4B benchmark", emptyList()))
-        val history = listOf(LLMMessage(role = LLMMessage.Role.USER, content = "Tell me about Qwen3"))
-        assertTrue(PreWebSearchRunner.shouldRewriteQuery("uska price kya hai?", history))
-        assertTrue(PreWebSearchRunner.shouldRewriteQuery("Compare it with Llama 4", history))
+    fun extractPlannedQueries_parsesSearchQueryLines() {
+        val raw = """
+            <think>I should check the latest release notes and benchmarks for Qwen3 Coder 35B.</think>
+            SEARCH_QUERY: Qwen3 Coder 35B release benchmarks
+            SEARCH_QUERY: "Qwen3 Coder 35B parameters"
+        """.trimIndent()
+
+        val queries = PreWebSearchRunner.extractPlannedQueries(raw)
+        assertEquals(
+            listOf("Qwen3 Coder 35B release benchmarks", "Qwen3 Coder 35B parameters"),
+            queries,
+        )
+    }
+
+    @Test
+    fun extractInitialThoughts_stripsSearchQueryLinesAndThinkTags() {
+        val raw = "<think>Need to verify current price.</think>\nSEARCH_QUERY: Pixel 9 price India"
+        val thoughts = PreWebSearchRunner.extractInitialThoughts("", raw)
+        assertEquals("Need to verify current price.", thoughts)
     }
 }
